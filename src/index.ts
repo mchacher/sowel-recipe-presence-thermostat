@@ -389,16 +389,28 @@ export function createRecipe(): RecipeDefinition {
       // Presence zones (spec 233): when listed, they replace the recipe's zone
       // as the source of presence.
       const presenceZones = normalizeStringArray(params.presenceZones);
+      // validate runs at every start too (boot, enable, recipe update), so a
+      // zone deleted or a PIR removed since must not stop the instance: only
+      // a list where no zone exists at all is refused.
       if (presenceZones.length > 0) {
         let sensors = 0;
+        let found = 0;
         for (const id of presenceZones) {
           if (!ctx.zoneManager.getById(id)) {
-            throw new Error(`Zone not found: ${id}`);
+            ctx.log(`Presence zone ${id} no longer exists — ignored`, "warn");
+            continue;
           }
+          found++;
           sensors += ctx.zoneAggregator.getByZoneId(id)?.motionSensors ?? 0;
         }
+        if (found === 0) {
+          throw new Error("None of the presence zones exists");
+        }
         if (sensors === 0) {
-          throw new Error("The presence zones have no motion sensor");
+          ctx.log(
+            "The presence zones have no motion sensor — recipe will only work with preheat windows",
+            "warn",
+          );
         }
       } else {
         const zoneData = ctx.zoneAggregator.getByZoneId(zone);
@@ -621,7 +633,7 @@ export function createRecipe(): RecipeDefinition {
       /** Motion of one watched zone. A zone deleted since is no motion, warned once. */
       function zoneMotion(id: string): boolean {
         const zoneData = ctx.zoneAggregator.getByZoneId(id);
-        if (!zoneData && !warnedMissing.has(id) && !ctx.zoneManager.getById(id)) {
+        if (namedZones && !zoneData && !warnedMissing.has(id) && !ctx.zoneManager.getById(id)) {
           warnedMissing.add(id);
           ctx.log(`Presence zone ${id} no longer exists — ignored`, "warn");
         }

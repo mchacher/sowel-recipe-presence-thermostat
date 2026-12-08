@@ -162,14 +162,16 @@ describe("presence zones: validation", () => {
   const validate = (params: Record<string, unknown>, sensors?: Record<string, number>) =>
     createRecipe().validate({ ...BASE, ...params }, zonedCtx(sensors).ctx as never);
 
-  it("refuses an unknown zone", () => {
-    expect(() => validate({ presenceZones: ["rdc", "nope"] })).toThrow(/Zone not found: nope/);
+  it("skips a zone that no longer exists, so a restart keeps the instance running", () => {
+    expect(() => validate({ presenceZones: ["rdc", "nope"] })).not.toThrow();
   });
 
-  it("refuses zones that hold no motion sensor at all", () => {
-    expect(() => validate({ presenceZones: ["rdc", "up"] }, { home: 4, rdc: 0, up: 0 })).toThrow(
-      /no motion sensor/,
-    );
+  it("refuses a list where no zone exists", () => {
+    expect(() => validate({ presenceZones: ["nope", "gone"] })).toThrow(/None of the presence zones/);
+  });
+
+  it("only warns when the zones hold no motion sensor at all", () => {
+    expect(() => validate({ presenceZones: ["rdc", "up"] }, { home: 4, rdc: 0, up: 0 })).not.toThrow();
   });
 
   it("accepts a zone without sensors next to one with", () => {
