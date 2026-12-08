@@ -191,6 +191,14 @@ export function createRecipe(): RecipeDefinition {
         defaultValue: "30m",
       },
       {
+        id: "presenceZones",
+        name: "Presence zones",
+        description: "Zones whose motion counts. Empty: the recipe's zone.",
+        type: "zone",
+        required: false,
+        list: true,
+      },
+      {
         id: "nightTemp",
         name: "Night Temperature",
         description:
@@ -308,6 +316,10 @@ export function createRecipe(): RecipeDefinition {
             name: "Délai",
             description: "Délai sans mouvement avant passage en éco",
           },
+          presenceZones: {
+            name: "Zones de présence",
+            description: "Zones dont les mouvements comptent. Vide : la zone de la recette.",
+          },
           nightTemp: {
             name: "Température nuit",
             description:
@@ -374,12 +386,28 @@ export function createRecipe(): RecipeDefinition {
       if (!zoneObj) {
         throw new Error(`Zone not found: ${zone}`);
       }
-      const zoneData = ctx.zoneAggregator.getByZoneId(zone);
-      if (zoneData && zoneData.motionSensors === 0) {
-        ctx.log(
-          "Zone has no motion sensors — recipe will only work with preheat windows",
-          "warn",
-        );
+      // Presence zones (spec 233): when listed, they replace the recipe's zone
+      // as the source of presence.
+      const presenceZones = normalizeStringArray(params.presenceZones);
+      if (presenceZones.length > 0) {
+        let sensors = 0;
+        for (const id of presenceZones) {
+          if (!ctx.zoneManager.getById(id)) {
+            throw new Error(`Zone not found: ${id}`);
+          }
+          sensors += ctx.zoneAggregator.getByZoneId(id)?.motionSensors ?? 0;
+        }
+        if (sensors === 0) {
+          throw new Error("The presence zones have no motion sensor");
+        }
+      } else {
+        const zoneData = ctx.zoneAggregator.getByZoneId(zone);
+        if (zoneData && zoneData.motionSensors === 0) {
+          ctx.log(
+            "Zone has no motion sensors — recipe will only work with preheat windows",
+            "warn",
+          );
+        }
       }
 
       // Validate thermostat
@@ -486,6 +514,10 @@ export function createRecipe(): RecipeDefinition {
     createInstance(params: Record<string, unknown>, ctx: RecipeContext) {
       // ── Parse parameters ─────────────────────────────────
       const zoneId = params.zone as string;
+      // Spec 233 — the zones whose motion counts; the recipe's zone by default.
+      const presenceZones = normalizeStringArray(params.presenceZones);
+      const watchedZones = presenceZones.length > 0 ? presenceZones : [zoneId];
+      const namedZones = presenceZones.length > 0;
       const thermostatId = params.thermostat as string;
       const comfortTemp = Number(params.comfortTemp);
       const ecoTemp = Number(params.ecoTemp);
@@ -584,9 +616,40 @@ export function createRecipe(): RecipeDefinition {
 
       // ── Motion state helper ──────────────────────────────
 
-      function hasMotion(): boolean {
-        const zoneData = ctx.zoneAggregator.getByZoneId(zoneId);
+      const warnedMissing = new Set<string>();
+
+      /** Motion of one watched zone. A zone deleted since is no motion, warned once. */
+      function zoneMotion(id: string): boolean {
+        const zoneData = ctx.zoneAggregator.getByZoneId(id);
+        if (!zoneData && !warnedMissing.has(id) && !ctx.zoneManager.getById(id)) {
+          warnedMissing.add(id);
+          ctx.log(`Presence zone ${id} no longer exists — ignored`, "warn");
+        }
         return zoneData?.motion ?? false;
+      }
+
+      /**
+       * The first watched zone with motion, or null. `override` carries the
+       * value an event just brought for its zone, so the OR never reads a
+       * value older than the event being handled.
+       */
+      function motionZone(override?: { zoneId: string; motion: boolean }): string | null {
+        for (const id of watchedZones) {
+          const motion = override && override.zoneId === id ? override.motion : zoneMotion(id);
+          if (motion) return id;
+        }
+        return null;
+      }
+
+      function hasMotion(): boolean {
+        return motionZone() !== null;
+      }
+
+      /** "Motion detected", naming the zone when the user picked the zones. */
+      function motionReason(base: string, zone: string | null): string {
+        if (!namedZones || !zone) return base;
+        const name = ctx.zoneManager.getById(zone)?.name ?? zone;
+        return `${base} (${name})`;
       }
 
       // ── Eco timer management ─────────────────────────────
@@ -727,7 +790,7 @@ export function createRecipe(): RecipeDefinition {
 
       // ── Event handlers ───────────────────────────────────
 
-      function onZoneChanged(motion: boolean): void {
+      function onZoneChanged(motion: boolean, zone: string | null = null): void {
         // Night mode: fixed setpoint, ignore presence changes
         if (currentMode === "night") return;
 
@@ -750,7 +813,7 @@ export function createRecipe(): RecipeDefinition {
           clearTimerState();
 
           if (currentMode === "eco") {
-            setComfort("Motion detected");
+            setComfort(motionReason("Motion detected", zone));
           }
           // If cocoon or comfort → stay in current mode, just cancel eco timer
         } else {
@@ -851,7 +914,7 @@ export function createRecipe(): RecipeDefinition {
             if (isInPreheatWindow()) {
               setComfort("Night ended — preheat window active");
             } else if (hasMotion()) {
-              setComfort("Night ended — motion detected");
+              setComfort(motionReason("Night ended — motion detected", motionZone()));
             } else {
               setEco("Night ended — no motion");
             }
@@ -874,13 +937,12 @@ export function createRecipe(): RecipeDefinition {
           return;
         }
 
-        const zoneData = ctx.zoneAggregator.getByZoneId(zoneId);
-        const motion = zoneData?.motion ?? false;
+        const zone = motionZone();
 
         if (isInPreheatWindow()) {
           setComfort("Recipe activated — preheat window active");
-        } else if (motion) {
-          setComfort("Recipe activated — motion detected");
+        } else if (zone) {
+          setComfort(motionReason("Recipe activated — motion detected", zone));
         } else {
           setEco("Recipe activated — no motion");
         }
@@ -895,10 +957,13 @@ export function createRecipe(): RecipeDefinition {
 
       // Subscribe to zone changes (motion)
       const unsubZone = ctx.eventBus.onType("zone.data.changed", (event) => {
-        if (event.zoneId !== zoneId) return;
-        onZoneChanged(
-          (event.aggregatedData as { motion: boolean })?.motion ?? false,
-        );
+        const changed = event.zoneId as string;
+        if (!watchedZones.includes(changed)) return;
+        const zone = motionZone({
+          zoneId: changed,
+          motion: (event.aggregatedData as { motion: boolean })?.motion ?? false,
+        });
+        onZoneChanged(zone !== null, zone);
       });
       unsubs.push(unsubZone);
 
