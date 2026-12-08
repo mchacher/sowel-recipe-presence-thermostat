@@ -736,7 +736,9 @@ export function createRecipe(): RecipeDefinition {
           if (motion) {
             cancelEcoTimer();
             clearTimerState();
-          } else {
+          } else if (!ecoTimer) {
+            // Arm once: zone.data.changed also fires on temperature, power,
+            // lights… and re-arming on each of those pushed eco back forever.
             startEcoTimerForOverrideClear();
           }
           return;
@@ -759,7 +761,9 @@ export function createRecipe(): RecipeDefinition {
             return;
           }
 
-          if (currentMode === "comfort" || currentMode === "cocoon") {
+          // Arm once, never re-arm: an event with no motion is not always a
+          // motion change (temperature, power, lights), see above.
+          if ((currentMode === "comfort" || currentMode === "cocoon") && !ecoTimer) {
             startEcoTimer();
           }
         }

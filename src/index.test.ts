@@ -71,3 +71,48 @@ describe("set_mode for a mode that is not configured (core #1210)", () => {
     });
   }
 });
+
+describe("eco timer and zone events that are not motion changes", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 8, 12, 0, 0));
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it("goes to eco 30 min after motion ends, whatever else the zone reports meanwhile", () => {
+    const { ctx, state, emit } = fakeCtx();
+    const handle = createRecipe().createInstance(
+      { zone: "z1", thermostat: "t1", comfortTemp: 20, ecoTemp: 17, timeout: "30m" },
+      ctx as never,
+    );
+    emit("zone.data.changed", { zoneId: "z1", aggregatedData: { motion: true } });
+    expect(state.get("currentMode")).toBe("comfort");
+    emit("zone.data.changed", { zoneId: "z1", aggregatedData: { motion: false } });
+    // A power or temperature change every 5 min, still no motion.
+    for (let i = 0; i < 5; i++) {
+      vi.advanceTimersByTime(5 * 60_000);
+      emit("zone.data.changed", { zoneId: "z1", aggregatedData: { motion: false } });
+    }
+    vi.advanceTimersByTime(5 * 60_000 + 1000);
+    expect(state.get("currentMode")).toBe("eco");
+    handle.stop();
+  });
+
+  it("a new motion still cancels the timer", () => {
+    const { ctx, state, emit } = fakeCtx();
+    const handle = createRecipe().createInstance(
+      { zone: "z1", thermostat: "t1", comfortTemp: 20, ecoTemp: 17, timeout: "30m" },
+      ctx as never,
+    );
+    emit("zone.data.changed", { zoneId: "z1", aggregatedData: { motion: true } });
+    emit("zone.data.changed", { zoneId: "z1", aggregatedData: { motion: false } });
+    vi.advanceTimersByTime(20 * 60_000);
+    emit("zone.data.changed", { zoneId: "z1", aggregatedData: { motion: true } });
+    emit("zone.data.changed", { zoneId: "z1", aggregatedData: { motion: false } });
+    vi.advanceTimersByTime(20 * 60_000);
+    expect(state.get("currentMode")).toBe("comfort");
+    vi.advanceTimersByTime(11 * 60_000);
+    expect(state.get("currentMode")).toBe("eco");
+    handle.stop();
+  });
+});
