@@ -116,3 +116,161 @@ describe("eco timer and zone events that are not motion changes", () => {
     handle.stop();
   });
 });
+
+// ============================================================
+// Presence zones (core spec 233)
+// ============================================================
+
+const ZONES: Record<string, string> = { home: "Maison", rdc: "RDC", up: "Etage 1", cave: "Sous-sol" };
+
+/** A ctx whose zones carry a mutable motion flag and sensor count. */
+function zonedCtx(sensors: Record<string, number> = { home: 4, rdc: 2, up: 1, cave: 1 }) {
+  const base = fakeCtx();
+  const motion: Record<string, boolean> = {};
+  const exists = new Set(Object.keys(ZONES));
+  const ctx = {
+    ...base.ctx,
+    zoneManager: {
+      getById: (id: string) => (exists.has(id) ? { id, name: ZONES[id] } : null),
+    },
+    zoneAggregator: {
+      getByZoneId: (id: string) =>
+        exists.has(id) ? { motion: motion[id] ?? false, motionSensors: sensors[id] ?? 0 } : null,
+    },
+    equipmentManager: {
+      getByIdWithDetails: () => ({
+        name: "PAC",
+        zoneId: "home",
+        dataBindings: [],
+        orderBindings: [{ alias: "setpoint" }],
+      }),
+    },
+  };
+  /** Sets a zone's motion and emits the event the aggregator would. */
+  const setMotion = (zoneId: string, value: boolean) => {
+    motion[zoneId] = value;
+    base.emit("zone.data.changed", { zoneId, aggregatedData: { motion: value } });
+  };
+  const remove = (zoneId: string) => void exists.delete(zoneId);
+  const logs = () => (ctx.log as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0] as string);
+  return { ctx, state: base.state, setMotion, motion, remove, logs };
+}
+
+const BASE = { zone: "home", thermostat: "t1", comfortTemp: 20, ecoTemp: 17, timeout: "30m" };
+
+describe("presence zones: validation", () => {
+  const validate = (params: Record<string, unknown>, sensors?: Record<string, number>) =>
+    createRecipe().validate({ ...BASE, ...params }, zonedCtx(sensors).ctx as never);
+
+  it("skips a zone that no longer exists, so a restart keeps the instance running", () => {
+    expect(() => validate({ presenceZones: ["rdc", "nope"] })).not.toThrow();
+  });
+
+  it("refuses a list where no zone exists", () => {
+    expect(() => validate({ presenceZones: ["nope", "gone"] })).toThrow(/None of the presence zones/);
+  });
+
+  it("only warns when the zones hold no motion sensor at all", () => {
+    expect(() => validate({ presenceZones: ["rdc", "up"] }, { home: 4, rdc: 0, up: 0 })).not.toThrow();
+  });
+
+  it("accepts a zone without sensors next to one with", () => {
+    expect(() => validate({ presenceZones: ["rdc", "up"] }, { home: 4, rdc: 2, up: 0 })).not.toThrow();
+  });
+
+  it("falls back to the single-zone checks when the list is empty or missing", () => {
+    expect(() => validate({ presenceZones: [] })).not.toThrow();
+    expect(() => validate({})).not.toThrow();
+    expect(() => validate({ zone: "nope" })).toThrow(/Zone not found: nope/);
+  });
+});
+
+describe("presence zones: instance", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 8, 12, 0, 0));
+  });
+  afterEach(() => vi.useRealTimers());
+
+  const start = (params: Record<string, unknown>, z = zonedCtx()) => {
+    const handle = createRecipe().createInstance({ ...BASE, ...params }, z.ctx as never);
+    return { ...z, handle };
+  };
+
+  it("without a list, follows the recipe's zone as before", () => {
+    const { setMotion, state, logs, handle } = start({});
+    setMotion("home", true);
+    expect(state.get("currentMode")).toBe("comfort");
+    expect(logs()).toContain("Motion detected — setpoint → 20°C (comfort)");
+    handle.stop();
+  });
+
+  it("ignores motion in a zone that is not listed, the recipe's own zone included", () => {
+    const { setMotion, state, handle } = start({ presenceZones: ["rdc", "up"] });
+    setMotion("cave", true);
+    setMotion("home", true);
+    expect(state.get("currentMode")).toBe("eco");
+    handle.stop();
+  });
+
+  it("goes to comfort on motion in a listed zone and names it", () => {
+    const { setMotion, state, logs, handle } = start({ presenceZones: ["rdc", "up"] });
+    setMotion("up", true);
+    expect(state.get("currentMode")).toBe("comfort");
+    expect(logs()).toContain("Motion detected (Etage 1) — setpoint → 20°C (comfort)");
+    handle.stop();
+  });
+
+  it("starts no eco timer while another listed zone still has motion", () => {
+    const { setMotion, state, handle } = start({ presenceZones: ["rdc", "up"] });
+    setMotion("rdc", true);
+    setMotion("up", true);
+    setMotion("rdc", false);
+    expect(state.get("timerExpiresAt")).toBeUndefined();
+    vi.advanceTimersByTime(31 * 60_000);
+    expect(state.get("currentMode")).toBe("comfort");
+    handle.stop();
+  });
+
+  it("goes to eco after the timeout once every listed zone is clear", () => {
+    const { setMotion, state, handle } = start({ presenceZones: ["rdc", "up"] });
+    setMotion("rdc", true);
+    setMotion("up", true);
+    setMotion("rdc", false);
+    setMotion("up", false);
+    vi.advanceTimersByTime(31 * 60_000);
+    expect(state.get("currentMode")).toBe("eco");
+    handle.stop();
+  });
+
+  it("starts in comfort when a listed zone already has motion", () => {
+    const z = zonedCtx();
+    z.motion.up = true;
+    const { state, handle } = start({ presenceZones: ["rdc", "up"] }, z);
+    expect(state.get("currentMode")).toBe("comfort");
+    handle.stop();
+  });
+
+  it("counts a deleted zone as no motion and warns once", () => {
+    const { setMotion, state, remove, logs, handle } = start({ presenceZones: ["rdc", "up"] });
+    remove("rdc");
+    setMotion("up", true);
+    setMotion("up", false);
+    setMotion("up", true);
+    expect(state.get("currentMode")).toBe("comfort");
+    expect(logs().filter((l) => l.includes("no longer exists"))).toHaveLength(1);
+    handle.stop();
+  });
+
+  it("keeps the night setpoint on motion in a listed zone", () => {
+    const { setMotion, state, handle } = start({
+      presenceZones: ["rdc"],
+      nightTemp: 16,
+      nightStart: "00:00",
+      nightEnd: "23:59",
+    });
+    setMotion("rdc", true);
+    expect(state.get("currentMode")).toBe("night");
+    handle.stop();
+  });
+});
