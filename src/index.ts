@@ -88,7 +88,7 @@ interface RecipeDefinition {
   createInstance(
     params: Record<string, unknown>,
     ctx: RecipeContext,
-  ): { stop(): void; onAction?(action: string, payload?: Record<string, unknown>): void };
+  ): { stop(reason?: "restart" | "disable" | "delete" | "shutdown"): void; onAction?(action: string, payload?: Record<string, unknown>): void };
 }
 
 // ============================================================
@@ -1012,7 +1012,26 @@ export function createRecipe(): RecipeDefinition {
       // ── Return instance ──────────────────────────────────
 
       return {
-        stop() {
+        stop(reason?: "restart" | "disable" | "delete" | "shutdown") {
+          // Nobody will lower the setpoint once the recipe is gone: do not
+          // leave a room it put in comfort. Restart/shutdown/older core keep
+          // today's behaviour (the next start syncs).
+          if (
+            (reason === "disable" || reason === "delete") &&
+            (currentMode === "comfort" || currentMode === "cocoon") &&
+            !overrideMode
+          ) {
+            ctx
+              .dispatchOrder(thermostatId, "setpoint", ecoTemp)
+              .then((r) => {
+                if (!r.success)
+                  ctx.log(`Setpoint → ${ecoTemp}°C FAILED: ${r.error}`, "error");
+              })
+              .catch((err) =>
+                ctx.log(`Error setting eco setpoint on stop: ${String(err)}`, "error"),
+              );
+            ctx.log(`Recipe stopped — setpoint → ${ecoTemp}°C (eco)`);
+          }
           cancelEcoTimer();
           if (periodicCheckTimer) {
             clearInterval(periodicCheckTimer);

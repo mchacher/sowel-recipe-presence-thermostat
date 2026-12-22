@@ -274,3 +274,56 @@ describe("presence zones: instance", () => {
     handle.stop();
   });
 });
+
+describe("stop reasons", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 8, 12, 0, 0));
+  });
+  afterEach(() => vi.useRealTimers());
+
+  const PARAMS = { zone: "z1", thermostat: "t1", comfortTemp: 20, ecoTemp: 17, timeout: "30m" };
+  const inComfort = () => {
+    const h = fakeCtx();
+    const handle = createRecipe().createInstance(PARAMS, h.ctx as never);
+    h.emit("zone.data.changed", { zoneId: "z1", aggregatedData: { motion: true } });
+    h.ctx.dispatchOrder.mockClear();
+    return { ...h, handle };
+  };
+
+  for (const reason of ["disable", "delete"] as const) {
+    it(`stop("${reason}") puts a room the recipe left in comfort back to eco`, () => {
+      const { ctx, handle } = inComfort();
+      handle.stop(reason);
+      expect(ctx.dispatchOrder).toHaveBeenCalledWith("t1", "setpoint", 17);
+    });
+  }
+
+  for (const reason of ["restart", "shutdown", undefined] as const) {
+    it(`stop(${reason}) sends nothing`, () => {
+      const { ctx, handle } = inComfort();
+      handle.stop(reason);
+      expect(ctx.dispatchOrder).not.toHaveBeenCalled();
+    });
+  }
+
+  for (const reason of ["disable", "delete"] as const) {
+    it(`stop("${reason}") puts a room left in cocoon back to eco`, () => {
+      const h = fakeCtx();
+      const handle = createRecipe().createInstance({ ...PARAMS, cocoonTemp: 23 }, h.ctx as never);
+      handle.onAction?.("set_mode", { mode: "cocoon" });
+      expect(h.ctx.dispatchOrder).toHaveBeenCalledWith("t1", "setpoint", 23);
+      h.ctx.dispatchOrder.mockClear();
+      handle.stop(reason);
+      expect(h.ctx.dispatchOrder).toHaveBeenCalledWith("t1", "setpoint", 17);
+    });
+  }
+
+  it("stop(disable) leaves a manual setpoint alone", () => {
+    const { ctx, emit, handle } = inComfort();
+    vi.advanceTimersByTime(6000);
+    emit("equipment.data.changed", { equipmentId: "t1", alias: "setpoint", value: 23 });
+    handle.stop("disable");
+    expect(ctx.dispatchOrder).not.toHaveBeenCalled();
+  });
+});
